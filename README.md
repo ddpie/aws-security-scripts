@@ -5,6 +5,7 @@ AWS 安全服务的一次性开通/配置脚本。每个脚本都可重复运行
 | 目录 | 内容 |
 |---|---|
 | [guardduty/](guardduty/) | 所有区域批量开通 GuardDuty、批量委派给安全账号 |
+| [alerting/](alerting/) | 各区域 GuardDuty / Inspector finding 转发到一个区域，由那里的规则统一推送 webhook |
 
 ## 前提
 
