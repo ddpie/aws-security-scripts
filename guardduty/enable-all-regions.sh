@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# GuardDuty 批量开通 + 批量委派（在组织管理账号里执行）
+# GuardDuty 批量开通 + 批量委派
+# --enable 可在任意单个账号里用（不需要组织、不委派）；--delegate、--members 在组织管理账号里用
 #
 # 用法：
+#   ./enable-all-regions.sh --profile <任意账号> --enable                    # 单账号：所有区域开通，不委派
 #   ./enable-all-regions.sh --profile <管理账号> --enable                    # 所有区域开通
 #   ./enable-all-regions.sh --profile <管理账号> --delegate 123456789012     # 所有区域委派给安全账号
 #   ./enable-all-regions.sh --profile <管理账号> --enable --delegate 123456789012
@@ -9,7 +11,7 @@
 #
 # 参数：
 #   --profile <名称>        AWS CLI profile（必填）
-#   --enable                没开 GuardDuty 的区域新建 detector；已开的区域不动
+#   --enable                没开 GuardDuty 的区域新建 detector；已暂停的区域恢复；已开的区域不动
 #   --delegate <账号ID>     把 GuardDuty 委派给这个账号；已委派给它的区域跳过，委派给别人的区域不覆盖
 #   --features base|default 新建 detector 的保护功能：base=只开基础检测、付费功能全关（默认）；default=AWS 默认
 #   --with <F1,F2>          配合 base：这些付费功能开启，其余仍关闭（如 LAMBDA_NETWORK_LOGS,EKS_AUDIT_LOGS）
@@ -37,7 +39,7 @@ while [[ $# -gt 0 ]]; do
     --yes)      YES=1; shift;;
     --members)  MEMBERS=1; shift;;
     --admin-profile) val "$@"; APROFILE=$2; shift 2;;
-    -h|--help)  sed -n '2,20p' "$0"; exit 0;;
+    -h|--help)  sed -n '2,22p' "$0"; exit 0;;
     *) die "未知参数 $1";;
   esac
 done
@@ -58,6 +60,10 @@ status_of() {
 
 command -v aws >/dev/null || die "没找到 aws 命令，请先安装 AWS CLI v2"
 gd() { aws --profile "$PROFILE" guardduty "$@"; }
+# detector 状态：ENABLED / DISABLED（已暂停），查询失败输出 ERR
+det_status() {
+  gd get-detector --region "$1" --detector-id "$2" --query Status --output text 2>/dev/null || echo ERR
+}
 # 当前委派：输出 "账号ID 状态"，没有委派时输出 "None None"
 admin_of() {
   gd list-organization-admin-accounts --region "$1" \
@@ -105,7 +111,11 @@ for R in "${REGIONS[@]}"; do
     case $det in
       None) line+=" 未开通 → 新建";;
       ERR)  line+=" 查询失败（权限/SCP？）";;
-      *)    line+=" 已开通，不动";;
+      *)    case $(det_status "$R" "$det") in
+              ENABLED)  line+=" 已开通，不动";;
+              DISABLED) line+=" 已暂停 → 恢复";;
+              *)        line+=" detector 状态查询失败";;
+            esac;;
     esac
   fi
   if [[ -n $DELEGATE ]]; then
@@ -200,6 +210,18 @@ for R in "${REGIONS[@]}"; do
       fi
     elif [[ $det == ERR ]]; then
       echo "  ${R}: 查询失败"; ok=0
+    else
+      st=$(det_status "$R" "$det")
+      if [[ $st == DISABLED ]]; then
+        # 只恢复检测，保护功能保持原样
+        if gd update-detector --region "$R" --detector-id "$det" --enable >/dev/null; then
+          echo "  ${R}: 已恢复（保护功能未改）"
+        else
+          echo "  ${R}: 恢复失败"; ok=0
+        fi
+      elif [[ $st != ENABLED ]]; then
+        echo "  ${R}: detector 状态查询失败"; ok=0
+      fi
     fi
   fi
   if [[ -n $DELEGATE ]]; then
