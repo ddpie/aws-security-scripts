@@ -1,11 +1,18 @@
 # GuardDuty 批量开通 + 批量委派
 
-GuardDuty 是区域级服务，开通和委派都要每个区域单独做。这个脚本在组织管理账号里一次处理所有区域。
+GuardDuty 是区域级服务，开通和委派都要每个区域单独做。这个脚本一次处理所有区域。
+
+- 单账号：只用 `--enable`，在当前账号所有区域开通，不需要组织，也不设委派管理员
+- 组织：在管理账号里用 `--enable`、`--delegate`、`--members`
 
 ## 用法
 
 ```bash
-# 所有区域开通
+# 单账号：所有区域开通，不委派（不需要组织）
+./enable-all-regions.sh --profile <账号> --enable --dry-run   # 先看一下
+./enable-all-regions.sh --profile <账号> --enable
+
+# 组织：管理账号所有区域开通
 ./enable-all-regions.sh --profile <管理账号> --enable
 
 # 所有区域委派给安全账号
@@ -21,7 +28,7 @@ GuardDuty 是区域级服务，开通和委派都要每个区域单独做。这�
 | 参数 | 说明 |
 |---|---|
 | `--profile` | AWS CLI profile，必填 |
-| `--enable` | 没开 GuardDuty 的区域新建 detector；已开的区域不动 |
+| `--enable` | 没开 GuardDuty 的区域新建 detector；已暂停的区域恢复（保护功能不改）；已开的区域不动。只用到当前账号权限，单账号也能用 |
 | `--delegate <账号ID>` | 委派给这个账号；已委派给它的跳过，已委派给别人的不覆盖 |
 | `--features base\|default` | 配合 `--enable`：新建 detector 的保护功能。`base`（默认）只开基础检测，付费功能全关；`default` 用 AWS 默认 |
 | `--with F1,F2` | 配合 `base`：列出的付费功能开启，其余关闭。例：`--with LAMBDA_NETWORK_LOGS,EKS_AUDIT_LOGS` 只开 Lambda Protection 和 EKS 审计日志。可选值见下文 |
