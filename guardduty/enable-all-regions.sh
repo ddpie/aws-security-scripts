@@ -6,10 +6,12 @@
 #   ./enable-all-regions.sh --profile <管理账号> --delegate 123456789012     # 所有区域委派给安全账号
 #   ./enable-all-regions.sh --profile <管理账号> --enable --delegate 123456789012
 #   ./enable-all-regions.sh --profile <管理账号> --members --admin-profile <安全账号>  # 所有区域把组织所有账号加为成员
+#   ./enable-all-regions.sh --profile <账号> --update --with RDS_LOGIN_EVENTS,RDS_DATA_RISK  # 已开通的区域追加开启功能
 #
 # 参数：
 #   --profile <名称>        AWS CLI profile（必填）
 #   --enable                没开 GuardDuty 的区域新建 detector；已开的区域不动
+#   --update                已开通的区域：把 --with 列出的功能开启，没列的功能保持原样（不会关闭任何功能）
 #   --delegate <账号ID>     把 GuardDuty 委派给这个账号；已委派给它的区域跳过，委派给别人的区域不覆盖
 #   --features base|default 新建 detector 的保护功能：base=只开基础检测、付费功能全关（默认）；default=AWS 默认
 #   --with <F1,F2>          配合 base：这些付费功能开启，其余仍关闭（如 LAMBDA_NETWORK_LOGS,EKS_AUDIT_LOGS）
@@ -20,7 +22,7 @@
 #   --yes                   跳过确认
 set -uo pipefail
 
-PROFILE=""; ENABLE=0; DELEGATE=""; FEATURES=base; WITH=""; ONLY=""; DRY=0; YES=0; MEMBERS=0; APROFILE=""
+PROFILE=""; ENABLE=0; UPDATE=0; DELEGATE=""; FEATURES=base; WITH=""; ONLY=""; DRY=0; YES=0; MEMBERS=0; APROFILE=""
 PAID=(S3_DATA_EVENTS EKS_AUDIT_LOGS EBS_MALWARE_PROTECTION RDS_LOGIN_EVENTS LAMBDA_NETWORK_LOGS RUNTIME_MONITORING AI_PROTECTION)
 
 die() { echo "错误: $*" >&2; exit 1; }
@@ -29,6 +31,7 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --profile)  val "$@"; PROFILE=$2; shift 2;;
     --enable)   ENABLE=1; shift;;
+    --update)   UPDATE=1; shift;;
     --delegate) val "$@"; DELEGATE=$2; shift 2;;
     --features) val "$@"; FEATURES=$2; shift 2;;
     --with)     val "$@"; WITH=$2; shift 2;;
@@ -42,7 +45,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n $PROFILE ]] || die "缺少 --profile"
-[[ $ENABLE == 1 || -n $DELEGATE || $MEMBERS == 1 ]] || die "至少要用 --enable、--delegate、--members 其中一个"
+[[ $ENABLE == 1 || $UPDATE == 1 || -n $DELEGATE || $MEMBERS == 1 ]] || die "至少要用 --enable、--update、--delegate、--members 其中一个"
+[[ $UPDATE == 0 || -n $WITH ]] || die "--update 需要 --with 指定要开启的功能"
 [[ $MEMBERS == 0 || -n $APROFILE ]] || die "--members 需要 --admin-profile <安全账号>"
 [[ -z $DELEGATE || $DELEGATE =~ ^[0-9]{12}$ ]] || die "--delegate 必须是 12 位账号 ID"
 [[ $FEATURES == base || $FEATURES == default ]] || die "--features 只能是 base 或 default"
@@ -92,9 +96,26 @@ for R in "${REGIONS[@]}"; do
   [[ $R =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] || die "区域名不对: '${R}'（--regions 用逗号分隔，比如 us-west-2,ap-northeast-1）"
 done
 
+# --update 用：已开通 detector 里 --with 列出但还没开启的功能，输出空格分隔的名字；查询失败输出 ERR
+missing_of() {
+  local en dr m="" f
+  en=$(gd get-detector --region "$1" --detector-id "$2" \
+    --query "Features[?Status=='ENABLED'].Name" --output text 2>/dev/null) || { echo ERR; return; }
+  dr=$(gd get-detector --region "$1" --detector-id "$2" \
+    --query "Features[?Name=='RDS_LOGIN_EVENTS'].AdditionalConfiguration[] | [?Name=='RDS_DATA_RISK'].Status | [0]" \
+    --output text 2>/dev/null) || { echo ERR; return; }
+  en=$(echo $en)   # text 输出用 Tab 分隔，统一成空格
+  for f in "${ON[@]}"; do
+    if [[ $f == RDS_DATA_RISK ]]; then [[ $dr == ENABLED ]] || m+="${f} "
+    else [[ " $en " == *" $f "* ]] || m+="${f} "; fi
+  done
+  echo "${m% }"
+}
+
 # ---------- 预检：只读 ----------
 echo "账号: ${ME}   区域(${#REGIONS[@]}个): ${REGIONS[*]}"
 [[ $ENABLE == 1 ]] && echo "开通: 是（新建 detector 的保护功能: ${FEATURES}${WITH:+，另开 ${WITH}}）"
+[[ $UPDATE == 1 ]] && echo "更新: 已开通的区域开启 ${WITH}，其他功能不动"
 [[ -n $DELEGATE ]] && echo "委派给: ${DELEGATE}"
 [[ $MEMBERS == 1 ]] && echo "加成员: 安全账号 ${ADMIN}，组织账号 ${#ACC[@]} 个（成员付费功能: ${WITH:-全关}）"
 echo
@@ -105,7 +126,18 @@ for R in "${REGIONS[@]}"; do
     case $det in
       None) line+=" 未开通 → 新建";;
       ERR)  line+=" 查询失败（权限/SCP？）";;
-      *)    line+=" 已开通，不动";;
+      *)    [[ $UPDATE == 1 ]] || line+=" 已开通，不动";;
+    esac
+  fi
+  if [[ $UPDATE == 1 ]]; then
+    [[ $ENABLE == 1 ]] || { det=$(gd list-detectors --region "$R" --query 'DetectorIds[0]' --output text 2>/dev/null) || det=ERR; }
+    case $det in
+      None) [[ $ENABLE == 1 ]] || line+=" 未开通，跳过";;
+      ERR)  [[ $ENABLE == 1 ]] || line+=" 查询失败（权限/SCP？）";;
+      *)    miss=$(missing_of "$R" "$det")
+            if   [[ $miss == ERR ]]; then line+=" 已开通 | 功能查询失败"
+            elif [[ -z $miss ]];     then line+=" 已开通 | ${WITH} 都已开启，不动"
+            else                          line+=" 已开通 | 将开启: ${miss}"; fi;;
     esac
   fi
   if [[ -n $DELEGATE ]]; then
@@ -155,7 +187,13 @@ org_arg() {    # 组织配置用：--with 里的 ALL，其余 NONE
   [[ $1 == RDS_LOGIN_EVENTS && $(status_of "$1") == ENABLED ]] && a+=",AdditionalConfiguration=[{Name=RDS_DATA_RISK,AutoEnable=$(auto_of RDS_DATA_RISK)}]"
   echo "$a"
 }
-OFF=(); OCF=()
+OFF=(); OCF=(); UPD=(); NEW=()
+for f in "${ON[@]}"; do   # --update 用：只开启列出的功能
+  [[ $f == RDS_DATA_RISK ]] && continue
+  a="Name=${f},Status=ENABLED"
+  [[ $f == RDS_LOGIN_EVENTS && " ${ON[*]} " == *" RDS_DATA_RISK "* ]] && a+=",AdditionalConfiguration=[{Name=RDS_DATA_RISK,Status=ENABLED}]"
+  UPD+=("$a")
+done
 for f in "${PAID[@]}"; do OFF+=("$(feat_arg "$f")"); OCF+=("$(org_arg "$f")"); done
 FAILED=(); OTHER=()
 ERR=$(mktemp); trap 'rm -f "$ERR"' EXIT
@@ -167,7 +205,7 @@ for R in "${REGIONS[@]}"; do
     if [[ $det == None ]]; then
       args=(create-detector --region "$R" --enable --finding-publishing-frequency FIFTEEN_MINUTES)
       if [[ $FEATURES == base ]] && gd "${args[@]}" --features "${OFF[@]}" >/dev/null 2>"$ERR"; then
-        echo "  ${R}: 已开通（基础检测${WITH:+ + ${WITH}}）"
+        echo "  ${R}: 已开通（基础检测${WITH:+ + ${WITH}}）"; NEW+=("$R")
       elif [[ $FEATURES == base ]]; then
         # 一次性关闭失败（多半是该区域不支持某项功能）：先按默认建，再逐项关
         echo "  ${R}: 建时关闭付费功能失败，改为建好后逐项关闭。原因: $(lasterr)"
@@ -189,7 +227,7 @@ for R in "${REGIONS[@]}"; do
               fi
             fi
           done
-          echo "  ${R}: 已开通"
+          echo "  ${R}: 已开通"; NEW+=("$R")
         else
           echo "  ${R}: 开通失败"; ok=0
         fi
@@ -200,6 +238,40 @@ for R in "${REGIONS[@]}"; do
       fi
     elif [[ $det == ERR ]]; then
       echo "  ${R}: 查询失败"; ok=0
+    fi
+  fi
+  if [[ $UPDATE == 1 ]]; then
+    udet=$(gd list-detectors --region "$R" --query 'DetectorIds[0]' --output text) || udet=ERR
+    if [[ " ${NEW[*]} " == *" $R "* ]]; then
+      :   # 本次刚新建，已按 --with 设置
+    elif [[ $udet == ERR ]]; then
+      echo "  ${R}: 查询失败"; ok=0
+    elif [[ $udet == None ]]; then
+      echo "  ${R}: 未开通，跳过更新"
+    else
+      miss=$(missing_of "$R" "$udet")
+      if [[ $miss == ERR ]]; then
+        echo "  ${R}: 功能查询失败"; ok=0
+      elif [[ -z $miss ]]; then
+        echo "  ${R}: ${WITH} 都已开启，不动"
+      elif gd update-detector --region "$R" --detector-id "$udet" --features "${UPD[@]}" >/dev/null 2>"$ERR"; then
+        echo "  ${R}: 已开启 ${miss}"
+      else
+        # 一次性设置失败（多半是该区域不支持某项功能）：逐项开启
+        echo "  ${R}: 一次性开启失败，改为逐项开启。原因: $(lasterr)"
+        for u in "${UPD[@]}"; do
+          n=${u%%,Status=*}; n=${n#Name=}
+          gd update-detector --region "$R" --detector-id "$udet" --features "$u" >/dev/null 2>"$ERR" && { echo "  ${R}: 已开启 ${n}"; continue; }
+          if [[ $u == *AdditionalConfiguration* ]] && grep -qiE 'not supported|not available|invalid' "$ERR" \
+             && gd update-detector --region "$R" --detector-id "$udet" --features "Name=RDS_LOGIN_EVENTS,Status=ENABLED" >/dev/null 2>"$ERR"; then
+            echo "  ${R}: 已开启 RDS_LOGIN_EVENTS（RDS_DATA_RISK 该区域不支持，跳过）"
+          elif grep -qiE 'not supported|not available|invalid.*feature' "$ERR"; then
+            echo "  ${R}: ${n} 该区域不支持，跳过"
+          else
+            echo "  ${R}: 开启 ${n} 失败: $(lasterr)"; ok=0
+          fi
+        done
+      fi
     fi
   fi
   if [[ -n $DELEGATE ]]; then
