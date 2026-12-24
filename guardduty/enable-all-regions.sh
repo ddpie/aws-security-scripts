@@ -7,11 +7,13 @@
 #   ./enable-all-regions.sh --profile <管理账号> --enable --delegate 123456789012
 #   ./enable-all-regions.sh --profile <管理账号> --members --admin-profile <安全账号>  # 所有区域把组织所有账号加为成员
 #   ./enable-all-regions.sh --profile <账号> --update --with RDS_LOGIN_EVENTS,RDS_DATA_RISK  # 已开通的区域追加开启功能
+#   ./enable-all-regions.sh --profile <安全账号> --update --org --with AI_PROTECTION  # 同时给组织所有成员追加开启
 #
 # 参数：
 #   --profile <名称>        AWS CLI profile（必填）
 #   --enable                没开 GuardDuty 的区域新建 detector；已开的区域不动
 #   --update                已开通的区域：把 --with 列出的功能开启，没列的功能保持原样（不会关闭任何功能）
+#   --org                   配合 --update，--profile 用委派管理员：现有成员也开启 --with 的功能，并设为组织自动启用(ALL)；其他功能不动
 #   --delegate <账号ID>     把 GuardDuty 委派给这个账号；已委派给它的区域跳过，委派给别人的区域不覆盖
 #   --features base|default 新建 detector 的保护功能：base=只开基础检测、付费功能全关（默认）；default=AWS 默认
 #   --with <F1,F2>          配合 base：这些付费功能开启，其余仍关闭（如 LAMBDA_NETWORK_LOGS,EKS_AUDIT_LOGS）
@@ -22,7 +24,7 @@
 #   --yes                   跳过确认
 set -uo pipefail
 
-PROFILE=""; ENABLE=0; UPDATE=0; DELEGATE=""; FEATURES=base; WITH=""; ONLY=""; DRY=0; YES=0; MEMBERS=0; APROFILE=""
+PROFILE=""; ENABLE=0; UPDATE=0; DELEGATE=""; FEATURES=base; WITH=""; ONLY=""; DRY=0; YES=0; MEMBERS=0; APROFILE=""; ORG=0
 PAID=(S3_DATA_EVENTS EKS_AUDIT_LOGS EBS_MALWARE_PROTECTION RDS_LOGIN_EVENTS LAMBDA_NETWORK_LOGS RUNTIME_MONITORING AI_PROTECTION)
 
 die() { echo "错误: $*" >&2; exit 1; }
@@ -32,6 +34,7 @@ while [[ $# -gt 0 ]]; do
     --profile)  val "$@"; PROFILE=$2; shift 2;;
     --enable)   ENABLE=1; shift;;
     --update)   UPDATE=1; shift;;
+    --org)      ORG=1; shift;;
     --delegate) val "$@"; DELEGATE=$2; shift 2;;
     --features) val "$@"; FEATURES=$2; shift 2;;
     --with)     val "$@"; WITH=$2; shift 2;;
@@ -40,13 +43,15 @@ while [[ $# -gt 0 ]]; do
     --yes)      YES=1; shift;;
     --members)  MEMBERS=1; shift;;
     --admin-profile) val "$@"; APROFILE=$2; shift 2;;
-    -h|--help)  sed -n '2,20p' "$0"; exit 0;;
+    -h|--help)  sed -n '2,/^set /p' "$0" | sed '$d'; exit 0;;
     *) die "未知参数 $1";;
   esac
 done
 [[ -n $PROFILE ]] || die "缺少 --profile"
 [[ $ENABLE == 1 || $UPDATE == 1 || -n $DELEGATE || $MEMBERS == 1 ]] || die "至少要用 --enable、--update、--delegate、--members 其中一个"
 [[ $UPDATE == 0 || -n $WITH ]] || die "--update 需要 --with 指定要开启的功能"
+[[ $ORG == 0 || $UPDATE == 1 ]] || die "--org 要和 --update 一起用"
+[[ $ORG == 0 || ($MEMBERS == 0 && $ENABLE == 0 && -z $DELEGATE) ]] || die "--org 不能和 --enable、--delegate、--members 一起用"
 [[ $MEMBERS == 0 || -n $APROFILE ]] || die "--members 需要 --admin-profile <安全账号>"
 [[ -z $DELEGATE || $DELEGATE =~ ^[0-9]{12}$ ]] || die "--delegate 必须是 12 位账号 ID"
 [[ $FEATURES == base || $FEATURES == default ]] || die "--features 只能是 base 或 default"
@@ -112,10 +117,43 @@ missing_of() {
   echo "${m% }"
 }
 
+# --org 用：组织级 GuardDuty 自动启用设置（ALL/NEW/NONE）；不是委派管理员或查询失败输出 ERR
+org_auto_of() {
+  local m
+  m=$(gd describe-organization-configuration --region "$1" --detector-id "$2" \
+    --query AutoEnableOrganizationMembers --output text 2>/dev/null) || { echo ERR; return; }
+  [[ $m =~ ^(ALL|NEW|NONE)$ ]] && echo "$m" || echo ERR
+}
+# --org 用：已启用的成员账号，空格分隔；查询失败输出 ERR
+members_of() {
+  local ids
+  ids=$(gd list-members --region "$1" --detector-id "$2" --only-associated true \
+    --query "Members[?RelationshipStatus=='Enabled'].AccountId" --output text 2>/dev/null) || { echo ERR; return; }
+  echo $ids
+}
+# 设置功能的组织自动启用；GuardDuty 本身的自动启用按原值传回（API 必填）
+org_auto_set() {   # 区域 detector 原值 feature...
+  local r=$1 d=$2 m=$3; shift 3
+  gd update-organization-configuration --region "$r" --detector-id "$d" \
+    --auto-enable-organization-members "$m" --features "$@" >/dev/null 2>"$ERR"
+}
+# 给现有成员开启功能，每次最多 50 个账号。全部成功返回 0；API 报错返回 1；个别账号没处理返回 2
+members_set() {    # 区域 detector "成员列表" feature...
+  local r=$1 d=$2 un i=0 rc=0 ids; read -ra ids <<<"$3"; shift 3
+  while [[ $i -lt ${#ids[@]} ]]; do
+    un=$(gd update-member-detectors --region "$r" --detector-id "$d" --account-ids "${ids[@]:$i:50}" \
+      --features "$@" --query 'UnprocessedAccounts[].[AccountId,Result]' --output text 2>"$ERR") || return 1
+    [[ -z $un || $un == None ]] || { echo "  ${r}: 成员未处理: ${un}"; rc=2; }
+    i=$((i + 50))
+  done
+  return $rc
+}
+
 # ---------- 预检：只读 ----------
 echo "账号: ${ME}   区域(${#REGIONS[@]}个): ${REGIONS[*]}"
 [[ $ENABLE == 1 ]] && echo "开通: 是（新建 detector 的保护功能: ${FEATURES}${WITH:+，另开 ${WITH}}）"
 [[ $UPDATE == 1 ]] && echo "更新: 已开通的区域开启 ${WITH}，其他功能不动"
+[[ $ORG == 1 ]] && echo "组织: 现有成员开启 ${WITH}，并设为组织自动启用(ALL)，其他功能不动"
 [[ -n $DELEGATE ]] && echo "委派给: ${DELEGATE}"
 [[ $MEMBERS == 1 ]] && echo "加成员: 安全账号 ${ADMIN}，组织账号 ${#ACC[@]} 个（成员付费功能: ${WITH:-全关}）"
 echo
@@ -137,7 +175,12 @@ for R in "${REGIONS[@]}"; do
       *)    miss=$(missing_of "$R" "$det")
             if   [[ $miss == ERR ]]; then line+=" 已开通 | 功能查询失败"
             elif [[ -z $miss ]];     then line+=" 已开通 | ${WITH} 都已开启，不动"
-            else                          line+=" 已开通 | 将开启: ${miss}"; fi;;
+            else                          line+=" 已开通 | 将开启: ${miss}"; fi
+            if [[ $ORG == 1 ]]; then
+              oa=$(org_auto_of "$R" "$det"); mem=$(members_of "$R" "$det")
+              if [[ $oa == ERR || $mem == ERR ]]; then line+=" | 组织查询失败（不是该区域的委派管理员？）"
+              else read -ra MA <<<"$mem"; line+=" | 成员 ${#MA[@]} 个 → 开启 ${WITH}，组织自动启用 → ALL"; fi
+            fi;;
     esac
   fi
   if [[ -n $DELEGATE ]]; then
@@ -187,12 +230,12 @@ org_arg() {    # 组织配置用：--with 里的 ALL，其余 NONE
   [[ $1 == RDS_LOGIN_EVENTS && $(status_of "$1") == ENABLED ]] && a+=",AdditionalConfiguration=[{Name=RDS_DATA_RISK,AutoEnable=$(auto_of RDS_DATA_RISK)}]"
   echo "$a"
 }
-OFF=(); OCF=(); UPD=(); NEW=()
-for f in "${ON[@]}"; do   # --update 用：只开启列出的功能
+OFF=(); OCF=(); UPD=(); UPO=(); NEW=()
+for f in ${ON[@]+"${ON[@]}"}; do   # --update 用：只开启列出的功能
   [[ $f == RDS_DATA_RISK ]] && continue
   a="Name=${f},Status=ENABLED"
   [[ $f == RDS_LOGIN_EVENTS && " ${ON[*]} " == *" RDS_DATA_RISK "* ]] && a+=",AdditionalConfiguration=[{Name=RDS_DATA_RISK,Status=ENABLED}]"
-  UPD+=("$a")
+  UPD+=("$a"); UPO+=("${a//Status=ENABLED/AutoEnable=ALL}")
 done
 for f in "${PAID[@]}"; do OFF+=("$(feat_arg "$f")"); OCF+=("$(org_arg "$f")"); done
 FAILED=(); OTHER=()
@@ -242,7 +285,7 @@ for R in "${REGIONS[@]}"; do
   fi
   if [[ $UPDATE == 1 ]]; then
     udet=$(gd list-detectors --region "$R" --query 'DetectorIds[0]' --output text) || udet=ERR
-    if [[ " ${NEW[*]} " == *" $R "* ]]; then
+    if [[ " ${NEW[*]:-} " == *" $R "* ]]; then
       :   # 本次刚新建，已按 --with 设置
     elif [[ $udet == ERR ]]; then
       echo "  ${R}: 查询失败"; ok=0
@@ -271,6 +314,39 @@ for R in "${REGIONS[@]}"; do
             echo "  ${R}: 开启 ${n} 失败: $(lasterr)"; ok=0
           fi
         done
+      fi
+      if [[ $ORG == 1 ]]; then
+        oa=$(org_auto_of "$R" "$udet"); mem=$(members_of "$R" "$udet")
+        if [[ $oa == ERR || $mem == ERR ]]; then
+          echo "  ${R}: 组织查询失败（不是该区域的委派管理员？）"; ok=0
+        else
+          read -ra MA <<<"$mem"
+          if org_auto_set "$R" "$udet" "$oa" "${UPO[@]}"; then
+            echo "  ${R}: 组织自动启用已设为 ALL: ${WITH}"
+          else
+            echo "  ${R}: 组织自动启用一次性设置失败，改为逐项设置。原因: $(lasterr)"
+            for u in "${UPO[@]}"; do
+              n=${u%%,AutoEnable=*}; n=${n#Name=}
+              if org_auto_set "$R" "$udet" "$oa" "$u"; then echo "  ${R}: 组织自动启用已设为 ALL: ${n}"
+              elif grep -qiE 'not supported|not available|invalid.*feature' "$ERR"; then echo "  ${R}: ${n} 该区域不支持，跳过"
+              else echo "  ${R}: 设置组织自动启用 ${n} 失败: $(lasterr)"; ok=0; fi
+            done
+          fi
+          members_set "$R" "$udet" "$mem" "${UPD[@]}"; rc=$?
+          if [[ $rc == 0 ]]; then echo "  ${R}: ${#MA[@]} 个成员已开启 ${WITH}"
+          elif [[ $rc == 2 ]]; then ok=0
+          else
+            echo "  ${R}: 成员一次性开启失败，改为逐项开启。原因: $(lasterr)"
+            for u in "${UPD[@]}"; do
+              n=${u%%,Status=*}; n=${n#Name=}
+              members_set "$R" "$udet" "$mem" "$u"; rc=$?
+              if [[ $rc == 0 ]]; then echo "  ${R}: ${#MA[@]} 个成员已开启 ${n}"
+              elif [[ $rc == 2 ]]; then ok=0
+              elif grep -qiE 'not supported|not available|invalid.*feature' "$ERR"; then echo "  ${R}: ${n} 该区域不支持，跳过"
+              else echo "  ${R}: 成员开启 ${n} 失败: $(lasterr)"; ok=0; fi
+            done
+          fi
+        fi
       fi
     fi
   fi

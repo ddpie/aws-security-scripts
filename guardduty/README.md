@@ -19,6 +19,9 @@ GuardDuty 是区域级服务，开通和委派都要每个区域单独做。这�
 
 # 已开通的区域追加开启功能（例：RDS 登录 + 数据活动监控），其他功能不动
 ./enable-all-regions.sh --profile <账号> --update --with RDS_LOGIN_EVENTS,RDS_DATA_RISK --dry-run
+
+# 在委派管理员账号里：自己和组织所有成员都追加开启 AI Protection，新加入的账号也自动开启，其他功能不动
+./enable-all-regions.sh --profile <安全账号> --update --org --with AI_PROTECTION --dry-run
 ```
 
 | 参数 | 说明 |
@@ -26,6 +29,7 @@ GuardDuty 是区域级服务，开通和委派都要每个区域单独做。这�
 | `--profile` | AWS CLI profile，必填 |
 | `--enable` | 没开 GuardDuty 的区域新建 detector；已开的区域不动 |
 | `--update` | 已开通的区域：把 `--with` 列出的功能开启，没列的功能保持原样，不会关闭任何功能；已全部开启的区域跳过。必须配合 `--with`。可以和 `--enable` 一起用：没开通的新建，已开通的追加 |
+| `--org` | 配合 `--update`，`--profile` 用委派管理员。除了自己的 detector，还给现有成员开启 `--with` 列出的功能，并把这些功能的组织自动启用设为 `ALL`。没列的功能、GuardDuty 本身的成员自动启用设置都不动。不加 `--org` 时 `--update` 只改当前账号自己 |
 | `--delegate <账号ID>` | 委派给这个账号；已委派给它的跳过，已委派给别人的不覆盖 |
 | `--features base\|default` | 配合 `--enable`：新建 detector 的保护功能。`base`（默认）只开基础检测，付费功能全关；`default` 用 AWS 默认 |
 | `--with F1,F2` | 配合 `base`：列出的付费功能开启，其余关闭。例：`--with LAMBDA_NETWORK_LOGS,EKS_AUDIT_LOGS` 只开 Lambda Protection 和 EKS 审计日志。可选值见下文 |
